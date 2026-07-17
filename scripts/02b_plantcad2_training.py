@@ -37,8 +37,16 @@ from transformers import (
     set_seed,
 )
 
-DEFAULT_MODEL = "kuleshov-group/PlantCAD2-Small-l24-d0768"
+# Local safetensors conversion of the HF checkpoint (pytorch_model.bin alone
+# cannot be loaded by transformers>=~4.50 on torch<2.6).
+DEFAULT_MODEL = str(
+    Path(__file__).resolve().parents[1]
+    / "model_outputs"
+    / "plantcad2"
+    / "base_PlantCAD2-Small-l24-d0768"
+)
 DEFAULT_MODEL_LABEL = "PlantCAD2-Small"
+HF_SOURCE_MODEL = "kuleshov-group/PlantCAD2-Small-l24-d0768"
 
 
 def numpy_softmax(logits: np.ndarray) -> np.ndarray:
@@ -97,13 +105,28 @@ def build_datasets(
 
 def tokenize_dataset(dataset: Dataset, tokenizer: AutoTokenizer, max_length: int) -> Dataset:
     def _tok(batch: Dict[str, List[str]]) -> Dict[str, np.ndarray]:
+        # Caduceus forward() rejects token_type_ids.
         return tokenizer(
             batch["text"],
             truncation=True,
             max_length=max_length,
+            return_token_type_ids=False,
         )
 
     return dataset.map(_tok, batched=True, remove_columns=["text"])
+
+
+def make_data_collator(tokenizer: AutoTokenizer):
+    """Pad batches and drop keys Caduceus forward() does not accept."""
+    base = DataCollatorWithPadding(tokenizer=tokenizer)
+
+    def _collate(features):
+        batch = base(features)
+        batch.pop("token_type_ids", None)
+        batch.pop("attention_mask", None)
+        return batch
+
+    return _collate
 
 
 def binary_metrics_from_logits(logits: np.ndarray, labels: np.ndarray) -> Dict[str, float]:
@@ -151,7 +174,8 @@ def make_training_arguments(
         seed=seed,
         bf16=bf16,
         fp16=fp16 and not bf16,
-        remove_unused_columns=False,
+        # Caduceus forward only accepts input_ids/labels (no attention_mask).
+        remove_unused_columns=True,
     )
     params = inspect.signature(TrainingArguments.__init__).parameters
     if "eval_strategy" in params:
@@ -233,7 +257,7 @@ def train_on_prebuilt_datasets(
         name: tokenize_dataset(dataset, tokenizer, max_length)
         for name, dataset in eval_datasets.items()
     }
-    data_collator = DataCollatorWithPadding(tokenizer=tokenizer)
+    data_collator = make_data_collator(tokenizer)
 
     run_output_dir = output_dir / run_name
     run_output_dir.mkdir(parents=True, exist_ok=True)

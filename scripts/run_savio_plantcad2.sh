@@ -182,7 +182,7 @@ python scripts/02b_plantcad2_training.py \
   --summary_output "${SUMMARY_OUT}" \
   --viz_output "${VIZ_OUT}" \
   --combo_name "${COMBO_NAME}" \
-  --model_name "kuleshov-group/PlantCAD2-Small-l24-d0768" \
+  --model_name "${REPO_ROOT}/model_outputs/plantcad2/base_PlantCAD2-Small-l24-d0768" \
   --model_label "PlantCAD2-Small" \
   --project "PETAL-benchmark-plantcad2" \
   --experiments "A,B" \
