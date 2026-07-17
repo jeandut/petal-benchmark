@@ -121,24 +121,39 @@ if [[ ! -d "${VENV_DIR}" ]]; then
 fi
 source "${VENV_DIR}/bin/activate"
 python -m pip install --upgrade pip
-# Caduceus/PlantCAD2 remote code needs mamba-ssm + causal-conv1d.
-# Build against the already-loaded torch (no build isolation).
 python -m pip install "transformers<5" datasets scikit-learn wandb accelerate peft
+
+# Install Caduceus deps from prebuilt cu118/torch2.3 wheels (do NOT let pip
+# pull a newer torch/CUDA stack — that broke the first smoke attempt).
 python - <<'PY'
 import importlib.util
 import subprocess
 import sys
 
-missing = []
-for pkg, mod in [("causal-conv1d>=1.2.0", "causal_conv1d"), ("mamba-ssm", "mamba_ssm")]:
-    if importlib.util.find_spec(mod) is None:
-        missing.append(pkg)
-if missing:
-    cmd = [sys.executable, "-m", "pip", "install", "--no-build-isolation", *missing]
-    print("[deps] installing:", " ".join(missing), flush=True)
+def need(mod: str) -> bool:
+    return importlib.util.find_spec(mod) is None
+
+wheels = []
+if need("causal_conv1d"):
+    wheels.append(
+        "https://github.com/Dao-AILab/causal-conv1d/releases/download/v1.4.0/"
+        "causal_conv1d-1.4.0+cu118torch2.3cxx11abiFALSE-cp311-cp311-linux_x86_64.whl"
+    )
+if need("mamba_ssm"):
+    wheels.append(
+        "https://github.com/state-spaces/mamba/releases/download/v2.2.2/"
+        "mamba_ssm-2.2.2+cu118torch2.3cxx11abiFALSE-cp311-cp311-linux_x86_64.whl"
+    )
+if wheels:
+    cmd = [sys.executable, "-m", "pip", "install", "--no-deps", *wheels]
+    print("[deps] installing prebuilt wheels:", *wheels, sep="\n  ", flush=True)
     subprocess.check_call(cmd)
 else:
     print("[deps] mamba-ssm and causal-conv1d already present", flush=True)
+
+import causal_conv1d  # noqa: F401
+import mamba_ssm  # noqa: F401
+print("[deps] import ok", flush=True)
 PY
 
 export WANDB_MODE="${WANDB_MODE:-offline}"
