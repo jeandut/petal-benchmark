@@ -189,6 +189,6 @@ python scripts/02b_plantcad2_training.py \
   --batch_size 16 \
   --epochs 3 \
   --max_length 512 \
-  --fp16
+  --bf16
 
 echo "[$(date)] DONE ${COMBO_NAME}"

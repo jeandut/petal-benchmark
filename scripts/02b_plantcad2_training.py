@@ -135,6 +135,9 @@ def binary_metrics_from_logits(logits: np.ndarray, labels: np.ndarray) -> Dict[s
     else:
         probs = numpy_softmax(logits)
         probs_pos = probs[:, 1]
+    if not np.isfinite(probs_pos).all():
+        # Surface numerical blow-ups instead of crashing sklearn.
+        return {"accuracy": float("nan"), "auprc": float("nan"), "f1": float("nan")}
     preds = (probs_pos >= 0.5).astype(int)
     return {
         "accuracy": float(accuracy_score(labels, preds)),
@@ -176,6 +179,7 @@ def make_training_arguments(
         fp16=fp16 and not bf16,
         # Caduceus forward only accepts input_ids/labels (no attention_mask).
         remove_unused_columns=True,
+        max_grad_norm=1.0,
     )
     params = inspect.signature(TrainingArguments.__init__).parameters
     if "eval_strategy" in params:
