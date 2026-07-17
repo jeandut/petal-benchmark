@@ -1,0 +1,567 @@
+#!/usr/bin/env python3
+"""Fine-tune PlantCAD2 for PETAL c-score stratified TF-binding evaluation.
+
+Sibling to scripts/02_colab_training.py. Keeps splits, negatives, metrics, and
+the Exp A / Exp B protocol identical so PlantCAD2 can be compared to
+Plant-DNABERT-BPE. Datasets are 512 bp; max_length defaults to 512 even though
+PlantCAD2 supports longer context.
+"""
+from __future__ import annotations
+
+import argparse
+import inspect
+import json
+import os
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+import numpy as np
+import pandas as pd
+import wandb
+from datasets import Dataset, concatenate_datasets
+from sklearn.metrics import (
+    accuracy_score,
+    average_precision_score,
+    f1_score,
+    precision_recall_fscore_support,
+)
+from sklearn.model_selection import train_test_split
+from transformers import (
+    AutoModelForSequenceClassification,
+    AutoTokenizer,
+    DataCollatorWithPadding,
+    Trainer,
+    TrainingArguments,
+    set_seed,
+)
+
+DEFAULT_MODEL = "kuleshov-group/PlantCAD2-Small-l24-d0768"
+DEFAULT_MODEL_LABEL = "PlantCAD2-Small"
+
+
+def numpy_softmax(logits: np.ndarray) -> np.ndarray:
+    z = logits - np.max(logits, axis=1, keepdims=True)
+    exp = np.exp(z)
+    return exp / np.sum(exp, axis=1, keepdims=True)
+
+
+def expand_path(path: Path) -> Path:
+    return Path(os.path.expanduser(str(path))).resolve()
+
+
+def git_sha(repo_root: Path) -> str:
+    try:
+        return (
+            subprocess.check_output(
+                ["git", "rev-parse", "--short", "HEAD"],
+                cwd=repo_root,
+                stderr=subprocess.DEVNULL,
+            )
+            .decode()
+            .strip()
+        )
+    except Exception:
+        return "unknown"
+
+
+def load_sequences(csv_path: Path) -> Tuple[List[str], List[int]]:
+    df = pd.read_csv(csv_path)
+    if "sequence" not in df.columns or "label" not in df.columns:
+        raise ValueError("Input CSV must contain columns: sequence,label")
+    sequences = df["sequence"].astype(str).tolist()
+    labels = df["label"].astype(int).tolist()
+    return sequences, labels
+
+
+def build_datasets(
+    sequences: List[str],
+    labels: List[int],
+    val_size: float,
+    test_size: float,
+    seed: int,
+) -> Tuple[Dataset, Dataset, Dataset]:
+    X_temp, X_test, y_temp, y_test = train_test_split(
+        sequences, labels, test_size=test_size, random_state=seed, stratify=labels
+    )
+    rel_val = val_size / max(1e-9, (1.0 - test_size))
+    X_train, X_val, y_train, y_val = train_test_split(
+        X_temp, y_temp, test_size=rel_val, random_state=seed, stratify=y_temp
+    )
+    train_ds = Dataset.from_dict({"text": X_train, "labels": y_train})
+    val_ds = Dataset.from_dict({"text": X_val, "labels": y_val})
+    test_ds = Dataset.from_dict({"text": X_test, "labels": y_test})
+    return train_ds, val_ds, test_ds
+
+
+def tokenize_dataset(dataset: Dataset, tokenizer: AutoTokenizer, max_length: int) -> Dataset:
+    def _tok(batch: Dict[str, List[str]]) -> Dict[str, np.ndarray]:
+        return tokenizer(
+            batch["text"],
+            truncation=True,
+            max_length=max_length,
+        )
+
+    return dataset.map(_tok, batched=True, remove_columns=["text"])
+
+
+def binary_metrics_from_logits(logits: np.ndarray, labels: np.ndarray) -> Dict[str, float]:
+    if logits.ndim == 1 or logits.shape[1] == 1:
+        probs_pos = 1.0 / (1.0 + np.exp(-logits.squeeze()))
+    else:
+        probs = numpy_softmax(logits)
+        probs_pos = probs[:, 1]
+    preds = (probs_pos >= 0.5).astype(int)
+    return {
+        "accuracy": float(accuracy_score(labels, preds)),
+        "auprc": float(average_precision_score(labels, probs_pos)),
+        "f1": float(f1_score(labels, preds)),
+    }
+
+
+def compute_metrics_fn(eval_pred) -> Dict[str, float]:
+    logits, labels = eval_pred
+    return binary_metrics_from_logits(logits, labels)
+
+
+def make_training_arguments(
+    output_dir: Path,
+    batch_size: int,
+    epochs: int,
+    learning_rate: float,
+    weight_decay: float,
+    seed: int,
+    bf16: bool,
+    fp16: bool,
+) -> TrainingArguments:
+    kwargs = dict(
+        output_dir=str(output_dir),
+        per_device_train_batch_size=batch_size,
+        per_device_eval_batch_size=batch_size,
+        num_train_epochs=epochs,
+        learning_rate=learning_rate,
+        weight_decay=weight_decay,
+        save_total_limit=1,
+        load_best_model_at_end=True,
+        metric_for_best_model="auprc",
+        greater_is_better=True,
+        report_to=["wandb"],
+        logging_steps=50,
+        seed=seed,
+        bf16=bf16,
+        fp16=fp16 and not bf16,
+        remove_unused_columns=False,
+    )
+    params = inspect.signature(TrainingArguments.__init__).parameters
+    if "eval_strategy" in params:
+        kwargs["eval_strategy"] = "epoch"
+        kwargs["save_strategy"] = "epoch"
+    else:
+        kwargs["evaluation_strategy"] = "epoch"
+        kwargs["save_strategy"] = "epoch"
+    return TrainingArguments(**kwargs)
+
+
+def find_cscore_csvs(dataset_dir: Path) -> Dict[str, Path]:
+    found: Dict[str, List[Path]] = {"c1": [], "c2c3": [], "c4": []}
+    for csv_path in dataset_dir.rglob("*.csv"):
+        stem = csv_path.stem
+        for bin_name in found:
+            if stem.endswith("_" + bin_name) or csv_path.parent.name == bin_name:
+                found[bin_name].append(csv_path)
+                break
+
+    resolved: Dict[str, Path] = {}
+    for bin_name, paths in found.items():
+        if not paths:
+            raise FileNotFoundError(f"Could not find {bin_name} CSV under {dataset_dir}")
+        unique_paths = sorted(set(paths))
+        if len(unique_paths) > 1:
+            path_list = "\n".join(str(path) for path in unique_paths)
+            raise ValueError(f"Found multiple {bin_name} CSVs under {dataset_dir}:\n{path_list}")
+        resolved[bin_name] = unique_paths[0]
+    return resolved
+
+
+def split_cscore_bin(csv_path: Path, seed: int) -> Tuple[Dataset, Dataset, Dataset]:
+    sequences, labels = load_sequences(csv_path)
+    return build_datasets(sequences, labels, val_size=0.1, test_size=0.2, seed=seed)
+
+
+def write_manifest(path: Path, payload: Dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+
+
+def train_on_prebuilt_datasets(
+    train_ds: Dataset,
+    val_ds: Dataset,
+    eval_datasets: Dict[str, Dataset],
+    output_dir: Path,
+    model_name: str,
+    model_label: str,
+    project: str,
+    run_name: str,
+    batch_size: int,
+    epochs: int,
+    learning_rate: float,
+    weight_decay: float,
+    seed: int,
+    max_length: int,
+    bf16: bool,
+    fp16: bool,
+    extra_config: Dict[str, str],
+    repo_root: Path,
+) -> List[Dict[str, float | str]]:
+    set_seed(seed)
+    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
+    model = AutoModelForSequenceClassification.from_pretrained(
+        model_name,
+        num_labels=2,
+        trust_remote_code=True,
+        problem_type="single_label_classification",
+        id2label={0: "NEGATIVE", 1: "POSITIVE"},
+        label2id={"NEGATIVE": 0, "POSITIVE": 1},
+    )
+
+    tokenized_train = tokenize_dataset(train_ds, tokenizer, max_length)
+    tokenized_val = tokenize_dataset(val_ds, tokenizer, max_length)
+    tokenized_eval = {
+        name: tokenize_dataset(dataset, tokenizer, max_length)
+        for name, dataset in eval_datasets.items()
+    }
+    data_collator = DataCollatorWithPadding(tokenizer=tokenizer)
+
+    run_output_dir = output_dir / run_name
+    run_output_dir.mkdir(parents=True, exist_ok=True)
+
+    run = wandb.init(
+        project=project,
+        name=run_name,
+        config={
+            "mode": "cscore_eval",
+            "model_name": model_name,
+            "model_label": model_label,
+            "batch_size": batch_size,
+            "epochs": epochs,
+            "learning_rate": learning_rate,
+            "weight_decay": weight_decay,
+            "seed": seed,
+            "max_length": max_length,
+            "bf16": bf16,
+            "fp16": fp16,
+            **extra_config,
+        },
+    )
+
+    args = make_training_arguments(
+        output_dir=run_output_dir,
+        batch_size=batch_size,
+        epochs=epochs,
+        learning_rate=learning_rate,
+        weight_decay=weight_decay,
+        seed=seed,
+        bf16=bf16,
+        fp16=fp16,
+    )
+
+    trainer = Trainer(
+        model=model,
+        args=args,
+        train_dataset=tokenized_train,
+        eval_dataset=tokenized_val,
+        tokenizer=tokenizer,
+        data_collator=data_collator,
+        compute_metrics=compute_metrics_fn,
+    )
+
+    trainer.train()
+    rows: List[Dict[str, float | str]] = []
+    for eval_bin, dataset in tokenized_eval.items():
+        pred_output = trainer.predict(test_dataset=dataset)
+        metrics = binary_metrics_from_logits(pred_output.predictions, pred_output.label_ids)
+        wandb.log({f"{eval_bin}/{key}": value for key, value in metrics.items()})
+        row: Dict[str, float | str] = {
+            "model_name": model_name,
+            "model_label": model_label,
+            "run_name": run_name,
+            "eval_bin": eval_bin,
+            **extra_config,
+        }
+        row.update(metrics)
+        rows.append(row)
+
+    best_dir = run_output_dir / "best_model"
+    trainer.save_model(str(best_dir))
+    write_manifest(
+        run_output_dir / "run_manifest.json",
+        {
+            "created_at_utc": datetime.now(timezone.utc).isoformat(),
+            "git_sha": git_sha(repo_root),
+            "model_name": model_name,
+            "model_label": model_label,
+            "run_name": run_name,
+            "batch_size": batch_size,
+            "epochs": epochs,
+            "learning_rate": learning_rate,
+            "weight_decay": weight_decay,
+            "seed": seed,
+            "max_length": max_length,
+            "bf16": bf16,
+            "fp16": fp16,
+            "wandb_run_id": getattr(run, "id", None),
+            **extra_config,
+        },
+    )
+    wandb.finish()
+    return rows
+
+
+def summary_to_viz(summary: pd.DataFrame, model_label: str) -> pd.DataFrame:
+    """Long-form CSV for scripts/03_visualize_results.py."""
+    rows: List[Dict[str, float | str]] = []
+    for _, row in summary.iterrows():
+        species = str(row.get("species", "NA"))
+        tf = str(row.get("tf", "NA"))
+        experiment = str(row.get("experiment", "NA"))
+        eval_bin = str(row.get("eval_bin", "NA"))
+        task = f"{species}_{tf}_{eval_bin}_{experiment}"
+        for metric in ("auprc", "f1"):
+            if metric not in row or pd.isna(row[metric]):
+                continue
+            rows.append(
+                {
+                    "Model": model_label,
+                    "Task": task,
+                    "Metric": metric,
+                    "Score": float(row[metric]),
+                    "species": species,
+                    "tf": tf,
+                    "eval_bin": eval_bin,
+                    "experiment": experiment,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def run_cscore_eval(
+    dataset_dir: Path,
+    output_dir: Path,
+    summary_output: Path,
+    viz_output: Path | None,
+    model_name: str,
+    model_label: str,
+    project: str,
+    batch_size: int,
+    epochs: int,
+    learning_rate: float,
+    weight_decay: float,
+    seed: int,
+    max_length: int,
+    bf16: bool,
+    fp16: bool,
+    experiments: List[str],
+    combo_name: str | None,
+    repo_root: Path,
+) -> pd.DataFrame:
+    csvs = find_cscore_csvs(dataset_dir)
+    splits = {bin_name: split_cscore_bin(path, seed=seed) for bin_name, path in csvs.items()}
+    train_splits = {bin_name: split[0] for bin_name, split in splits.items()}
+    val_splits = {bin_name: split[1] for bin_name, split in splits.items()}
+    test_splits = {bin_name: split[2] for bin_name, split in splits.items()}
+
+    if combo_name:
+        species, tf = combo_name.split("_", 1)
+    else:
+        species, tf = "NA", "NA"
+
+    rows: List[Dict[str, float | str]] = []
+    if "A" in experiments:
+        rows.extend(
+            train_on_prebuilt_datasets(
+                train_ds=train_splits["c4"],
+                val_ds=val_splits["c4"],
+                eval_datasets=test_splits,
+                output_dir=output_dir,
+                model_name=model_name,
+                model_label=model_label,
+                project=project,
+                run_name="cscore_eval_A_train_c4",
+                batch_size=batch_size,
+                epochs=epochs,
+                learning_rate=learning_rate,
+                weight_decay=weight_decay,
+                seed=seed,
+                max_length=max_length,
+                bf16=bf16,
+                fp16=fp16,
+                extra_config={
+                    "experiment": "A_train_c4",
+                    "train_bins": "c4",
+                    "species": species,
+                    "tf": tf,
+                    "combo_name": combo_name or "NA",
+                },
+                repo_root=repo_root,
+            )
+        )
+
+    if "B" in experiments:
+        combined_train = concatenate_datasets(
+            [train_splits["c1"], train_splits["c2c3"], train_splits["c4"]]
+        )
+        combined_val = concatenate_datasets(
+            [val_splits["c1"], val_splits["c2c3"], val_splits["c4"]]
+        )
+        rows.extend(
+            train_on_prebuilt_datasets(
+                train_ds=combined_train,
+                val_ds=combined_val,
+                eval_datasets=test_splits,
+                output_dir=output_dir,
+                model_name=model_name,
+                model_label=model_label,
+                project=project,
+                run_name="cscore_eval_B_train_combined",
+                batch_size=batch_size,
+                epochs=epochs,
+                learning_rate=learning_rate,
+                weight_decay=weight_decay,
+                seed=seed,
+                max_length=max_length,
+                bf16=bf16,
+                fp16=fp16,
+                extra_config={
+                    "experiment": "B_train_combined",
+                    "train_bins": "c1+c2c3+c4",
+                    "species": species,
+                    "tf": tf,
+                    "combo_name": combo_name or "NA",
+                },
+                repo_root=repo_root,
+            )
+        )
+
+    summary = pd.DataFrame(rows)
+    summary_output.parent.mkdir(parents=True, exist_ok=True)
+    summary.to_csv(summary_output, index=False)
+
+    if viz_output is not None:
+        viz = summary_to_viz(summary, model_label=model_label)
+        viz_output.parent.mkdir(parents=True, exist_ok=True)
+        viz.to_csv(viz_output, index=False)
+
+    write_manifest(
+        output_dir / "combo_manifest.json",
+        {
+            "created_at_utc": datetime.now(timezone.utc).isoformat(),
+            "git_sha": git_sha(repo_root),
+            "combo_name": combo_name,
+            "dataset_dir": str(dataset_dir),
+            "model_name": model_name,
+            "model_label": model_label,
+            "experiments": experiments,
+            "batch_size": batch_size,
+            "epochs": epochs,
+            "learning_rate": learning_rate,
+            "weight_decay": weight_decay,
+            "seed": seed,
+            "max_length": max_length,
+            "summary_output": str(summary_output),
+            "viz_output": str(viz_output) if viz_output else None,
+            "source_csvs": {k: str(v) for k, v in csvs.items()},
+        },
+    )
+    return summary
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Fine-tune PlantCAD2 for PETAL c-score TF-binding benchmarks."
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["cscore_eval"],
+        default="cscore_eval",
+        help="Only cscore_eval is supported in 02b (match Phase-2 BPE protocol).",
+    )
+    parser.add_argument("--dataset_dir", type=Path, required=True)
+    parser.add_argument("--output_dir", type=Path, required=True)
+    parser.add_argument(
+        "--summary_output",
+        type=Path,
+        default=Path("results/plantcad2/cscore_summary.csv"),
+    )
+    parser.add_argument(
+        "--viz_output",
+        type=Path,
+        default=Path("results/plantcad2/viz_plantcad2.csv"),
+        help="Long-form Model/Task/Metric/Score CSV for 03_visualize_results.py",
+    )
+    parser.add_argument("--model_name", type=str, default=DEFAULT_MODEL)
+    parser.add_argument("--model_label", type=str, default=DEFAULT_MODEL_LABEL)
+    parser.add_argument("--project", type=str, default="PETAL-benchmark-plantcad2")
+    parser.add_argument("--combo_name", type=str, default=None, help="e.g. Ath_AT1G18330")
+    parser.add_argument(
+        "--experiments",
+        type=str,
+        default="A,B",
+        help="Comma-separated: A, B, or A,B",
+    )
+    parser.add_argument("--batch_size", type=int, default=16)
+    parser.add_argument("--epochs", type=int, default=3)
+    parser.add_argument("--learning_rate", type=float, default=2e-5)
+    parser.add_argument("--weight_decay", type=float, default=0.01)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--max_length",
+        type=int,
+        default=512,
+        help="Keep 512 to match BPE / baumgart 512bp windows (PlantCAD2 max is 8192).",
+    )
+    parser.add_argument("--bf16", action="store_true", help="Use bf16 if GPU supports it")
+    parser.add_argument("--fp16", action="store_true", help="Use fp16 (ignored if --bf16)")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    repo_root = Path(__file__).resolve().parents[1]
+    experiments = [e.strip().upper() for e in args.experiments.split(",") if e.strip()]
+    if not experiments or any(e not in {"A", "B"} for e in experiments):
+        raise ValueError("--experiments must be a subset of A,B")
+
+    if args.max_length != 512:
+        print(
+            f"WARNING: max_length={args.max_length}. Baumgart datasets are 512 bp; "
+            "non-512 values break strict BPE parity."
+        )
+
+    summary = run_cscore_eval(
+        dataset_dir=expand_path(args.dataset_dir),
+        output_dir=expand_path(args.output_dir),
+        summary_output=expand_path(args.summary_output),
+        viz_output=expand_path(args.viz_output) if args.viz_output else None,
+        model_name=args.model_name,
+        model_label=args.model_label,
+        project=args.project,
+        batch_size=args.batch_size,
+        epochs=args.epochs,
+        learning_rate=args.learning_rate,
+        weight_decay=args.weight_decay,
+        seed=args.seed,
+        max_length=args.max_length,
+        bf16=args.bf16,
+        fp16=args.fp16,
+        experiments=experiments,
+        combo_name=args.combo_name,
+        repo_root=repo_root,
+    )
+    print(summary.to_string(index=False))
+
+
+if __name__ == "__main__":
+    main()
