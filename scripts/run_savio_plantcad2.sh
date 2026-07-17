@@ -121,7 +121,7 @@ if [[ ! -d "${VENV_DIR}" ]]; then
 fi
 source "${VENV_DIR}/bin/activate"
 python -m pip install --upgrade pip
-python -m pip install "transformers<5" datasets scikit-learn wandb accelerate peft einops ninja packaging
+python -m pip install "transformers<5" datasets scikit-learn wandb accelerate peft einops ninja packaging "typing_extensions>=4.12"
 
 # Install Caduceus deps from prebuilt cu118/torch2.3 wheels (do NOT let pip
 # pull a newer torch/CUDA stack — that broke the first smoke attempt).
