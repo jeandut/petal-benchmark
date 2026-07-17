@@ -31,6 +31,13 @@ MODEL_DIR="${REPO_ROOT}/model_outputs/plantcad2"
 VENV_DIR="${REPO_ROOT}/.venvs/petal_train"
 LOG_DIR="${REPO_ROOT}/logs"
 
+# Anaconda's libstdc++ provides GLIBCXX_3.4.29 required by system-site pandas.
+if [[ -n "${CONDA_PREFIX:-}" && -d "${CONDA_PREFIX}/lib" ]]; then
+  export LD_LIBRARY_PATH="${CONDA_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+elif [[ -d /global/software/rocky-8.x86_64/manual/modules/langs/anaconda3/2024.02-1/lib ]]; then
+  export LD_LIBRARY_PATH="/global/software/rocky-8.x86_64/manual/modules/langs/anaconda3/2024.02-1/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+fi
+
 mkdir -p "${RESULTS_DIR}" "${MODEL_DIR}" "${LOG_DIR}" "${REPO_ROOT}/hf_cache"
 cd "${REPO_ROOT}"
 
@@ -114,17 +121,40 @@ if [[ ! -d "${VENV_DIR}" ]]; then
 fi
 source "${VENV_DIR}/bin/activate"
 python -m pip install --upgrade pip
-# Caduceus/PlantCAD2 remote code often needs mamba-ssm + causal-conv1d.
+# Caduceus/PlantCAD2 remote code needs mamba-ssm + causal-conv1d.
+# Build against the already-loaded torch (no build isolation).
 python -m pip install "transformers<5" datasets scikit-learn wandb accelerate peft
-python -m pip install "mamba-ssm" "causal-conv1d>=1.2.0" || {
-  echo "[$(date)] WARNING: mamba-ssm/causal-conv1d pip install failed; trying training anyway"
-}
+python - <<'PY'
+import importlib.util
+import subprocess
+import sys
+
+missing = []
+for pkg, mod in [("causal-conv1d>=1.2.0", "causal_conv1d"), ("mamba-ssm", "mamba_ssm")]:
+    if importlib.util.find_spec(mod) is None:
+        missing.append(pkg)
+if missing:
+    cmd = [sys.executable, "-m", "pip", "install", "--no-build-isolation", *missing]
+    print("[deps] installing:", " ".join(missing), flush=True)
+    subprocess.check_call(cmd)
+else:
+    print("[deps] mamba-ssm and causal-conv1d already present", flush=True)
+PY
 
 export WANDB_MODE="${WANDB_MODE:-offline}"
 export TOKENIZERS_PARALLELISM=false
 export HF_HOME="${REPO_ROOT}/hf_cache"
 export TRANSFORMERS_CACHE="${REPO_ROOT}/hf_cache"
 export HF_HUB_DISABLE_TELEMETRY=1
+
+# Fail fast if the GLIBCXX / pandas issue is still present.
+python - <<'PY'
+import pandas as pd
+import torch
+print(f"pandas={pd.__version__} torch={torch.__version__} cuda={torch.cuda.is_available()}", flush=True)
+if not torch.cuda.is_available():
+    raise SystemExit("CUDA not available in this job")
+PY
 
 OUT_DIR="${MODEL_DIR}/${COMBO_NAME}"
 SUMMARY_OUT="${RESULTS_DIR}/cscore_summary_${COMBO_NAME}.csv"
