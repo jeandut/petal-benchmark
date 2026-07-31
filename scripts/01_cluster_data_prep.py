@@ -1,190 +1,87 @@
-#!/usr/bin/env python3
-from __future__ import annotations
-
 import argparse
-import os
-import random
-import shutil
+
 import subprocess
-import sys
-import tempfile
-from pathlib import Path
-from typing import Iterable, List, Tuple
-
 import pandas as pd
+import os
+import sys
 
+def run_command(cmd):
+    """Runs a shell command and handles errors."""
+    print(f"Running: {cmd}")
+    try:
+        subprocess.run(cmd, shell=True, check=True, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as e:
+        print(f"Error running command: {cmd}")
+        print(e.stderr.decode())
+        sys.exit(1)
 
-def ensure_executable_exists(executable_name: str) -> None:
-    """Raise an error if the required executable is not available on PATH."""
-    if shutil.which(executable_name) is None:
-        raise RuntimeError(f"Required executable not found on PATH: {executable_name}")
+def main():
+    parser = argparse.ArgumentParser(description="Prepare ChIP-seq data for training.")
+    parser.add_argument("--narrowPeak", required=True, help="Path to the narrowPeak file (Positives)")
+    parser.add_argument("--genome", required=True, help="Path to the genome FASTA file")
+    parser.add_argument("--chrom_sizes", required=True, help="Path to the chromosome sizes file")
+    parser.add_argument("--output", required=True, help="Path to output CSV")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed for shuffling")
+    
+    args = parser.parse_args()
 
+    # Temporary files
+    pos_fasta = "temp_positives.fa"
+    neg_bed = "temp_negatives.bed"
+    neg_fasta = "temp_negatives.fa"
 
-def run_command(command: List[str]) -> None:
-    """Run a shell command, raising a clear error on failure."""
-    completed = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    if completed.returncode != 0:
-        raise RuntimeError(
-            f"Command failed: {' '.join(command)}\nSTDOUT:\n{completed.stdout}\nSTDERR:\n{completed.stderr}"
-        )
+    # 1. Extract Positives (Actual Binding Sites)
+    # bedtools getfasta -fi <genome> -bed <peaks> -fo <output>
+    print("--- Step 1: Extracting Positive Sequences ---")
+    run_command(f"bedtools getfasta -fi {args.genome} -bed {args.narrowPeak} -fo {pos_fasta}")
 
+    # 2. Generate Negatives (Background)
+    # bedtools shuffle -i <peaks> -g <chrom_sizes> -excl <peaks> ...
+    # We exclude the peaks themselves so we don't pick a binding site as a negative
+    print("--- Step 2: Generating Negative Regions ---")
+    run_command(f"bedtools shuffle -i {args.narrowPeak} -g {args.chrom_sizes} -excl {args.narrowPeak} -seed {args.seed} > {neg_bed}")
 
-def parse_fai_to_sizes(fai_path: Path, sizes_out: Path) -> Path:
-    """Convert a .fai index file to a two-column chrom sizes file."""
-    with fai_path.open("r") as fin, sizes_out.open("w") as fout:
-        for line in fin:
-            if not line.strip():
-                continue
-            fields = line.split("\t")
-            chrom, length = fields[0], fields[1]
-            fout.write(f"{chrom}\t{length}\n")
-    return sizes_out
+    # 3. Extract Negative Sequences
+    print("--- Step 3: Extracting Negative Sequences ---")
+    run_command(f"bedtools getfasta -fi {args.genome} -bed {neg_bed} -fo {neg_fasta}")
 
+    # 4. Process into CSV
+    print("--- Step 4: Creating Dataset ---")
+    data = []
 
-def compute_genome_sizes_from_fasta(fasta_path: Path, sizes_out: Path) -> Path:
-    """Compute chromosome sizes by streaming the FASTA file (no external tools)."""
-    total = 0
-    current_chrom = None
-    with fasta_path.open("r") as fin, sizes_out.open("w") as fout:
-        for raw in fin:
-            line = raw.rstrip("\n")
-            if line.startswith(">"):
-                if current_chrom is not None:
-                    fout.write(f"{current_chrom}\t{total}\n")
-                current_chrom = line[1:].split()[0]
-                total = 0
-            else:
-                total += len(line)
-        if current_chrom is not None:
-            fout.write(f"{current_chrom}\t{total}\n")
-    return sizes_out
+    def load_fasta(filename, label):
+        with open(filename, "r") as f:
+            seq = ""
+            for line in f:
+                line = line.strip()
+                if line.startswith(">"):
+                    if seq:
+                        # Filter Ns
+                        if "N" not in seq.upper():
+                            data.append({"sequence": seq.upper(), "label": label})
+                    seq = ""
+                else:
+                    seq += line
+            # Process last sequence
+            if seq and "N" not in seq.upper():
+                data.append({"sequence": seq.upper(), "label": label})
 
+    load_fasta(pos_fasta, 1)
+    load_fasta(neg_fasta, 0)
 
-def ensure_genome_sizes(genome_fasta: Path, working_dir: Path) -> Path:
-    """Return path to a chrom sizes file derived from FASTA (.fai if present, else attempt samtools, else Python)."""
-    fai_path = genome_fasta.with_suffix(genome_fasta.suffix + ".fai")
-    sizes_out = working_dir / "genome.sizes"
+    # 5. Save
+    df = pd.DataFrame(data)
+    df = df.sample(frac=1, random_state=args.seed).reset_index(drop=True)
+    
+    print(f"Saving {len(df)} sequences to {args.output}...")
+    df.to_csv(args.output, index=False)
 
-    if fai_path.exists():
-        return parse_fai_to_sizes(fai_path, sizes_out)
+    # Cleanup
+    os.remove(pos_fasta)
+    os.remove(neg_bed)
+    os.remove(neg_fasta)
 
-    samtools_path = shutil.which("samtools")
-    if samtools_path is not None:
-        run_command([samtools_path, "faidx", str(genome_fasta)])
-        if fai_path.exists():
-            return parse_fai_to_sizes(fai_path, sizes_out)
-
-    return compute_genome_sizes_from_fasta(genome_fasta, sizes_out)
-
-
-def bedtools_getfasta(genome_fasta: Path, bed_path: Path, out_fasta: Path) -> None:
-    """Extract FASTA sequences for the intervals in BED using bedtools getfasta."""
-    bedtools = shutil.which("bedtools") or "bedtools"
-    run_command([bedtools, "getfasta", "-fi", str(genome_fasta), "-bed", str(bed_path), "-fo", str(out_fasta), "-s"])
-
-
-def bedtools_shuffle(
-    bed_in: Path,
-    chrom_sizes: Path,
-    bed_out: Path,
-    seed: int | None,
-) -> None:
-    """Shuffle BED intervals across the genome while excluding original peaks and avoiding overlaps."""
-    bedtools = shutil.which("bedtools") or "bedtools"
-    cmd = [bedtools, "shuffle", "-i", str(bed_in), "-g", str(chrom_sizes), "-excl", str(bed_in), "-noOverlapping"]
-    if seed is not None:
-        cmd += ["-seed", str(seed)]
-    completed = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    if completed.returncode != 0:
-        raise RuntimeError(
-            f"bedtools shuffle failed\nSTDOUT:\n{completed.stdout}\nSTDERR:\n{completed.stderr}"
-        )
-    bed_out.write_text(completed.stdout)
-
-
-def read_fasta_sequences(fasta_path: Path) -> List[str]:
-    """Parse a FASTA file into a list of sequences."""
-    sequences: List[str] = []
-    current: List[str] = []
-    with fasta_path.open("r") as fin:
-        for raw in fin:
-            line = raw.strip()
-            if not line:
-                continue
-            if line.startswith(">"):
-                if current:
-                    sequences.append("".join(current))
-                    current = []
-            else:
-                current.append(line)
-        if current:
-            sequences.append("".join(current))
-    return sequences
-
-
-def filter_sequences_drop_ns(sequences: Iterable[str]) -> List[str]:
-    """Return sequences without ambiguous bases."""
-    return [seq.upper() for seq in sequences if "N" not in seq.upper()]
-
-
-def make_balanced_dataframe(positives: List[str], negatives: List[str], seed: int) -> pd.DataFrame:
-    """Return a balanced DataFrame with columns sequence,label."""
-    random.Random(seed).shuffle(positives)
-    random.Random(seed).shuffle(negatives)
-    n = min(len(positives), len(negatives))
-    pos_sel = positives[:n]
-    neg_sel = negatives[:n]
-    df_pos = pd.DataFrame({"sequence": pos_sel, "label": 1})
-    df_neg = pd.DataFrame({"sequence": neg_sel, "label": 0})
-    df = pd.concat([df_pos, df_neg], ignore_index=True)
-    df = df.sample(frac=1.0, random_state=seed).reset_index(drop=True)
-    return df
-
-
-def prepare_dataset(narrowpeak: Path, genome: Path, output_csv: Path, seed: int) -> None:
-    """Run bedtools workflow to generate balanced positive/negative sequences and write CSV."""
-    ensure_executable_exists("bedtools")
-    with tempfile.TemporaryDirectory() as tmpdir_str:
-        tmpdir = Path(tmpdir_str)
-        chrom_sizes = ensure_genome_sizes(genome, tmpdir)
-
-        pos_fa = tmpdir / "positives.fa"
-        bedtools_getfasta(genome, narrowpeak, pos_fa)
-
-        neg_bed = tmpdir / "negatives.bed"
-        bedtools_shuffle(narrowpeak, chrom_sizes, neg_bed, seed)
-
-        neg_fa = tmpdir / "negatives.fa"
-        bedtools_getfasta(genome, neg_bed, neg_fa)
-
-        pos_sequences = filter_sequences_drop_ns(read_fasta_sequences(pos_fa))
-        neg_sequences = filter_sequences_drop_ns(read_fasta_sequences(neg_fa))
-
-        if not pos_sequences or not neg_sequences:
-            raise RuntimeError("No sequences after filtering; check inputs and genome compatibility.")
-
-        df = make_balanced_dataframe(pos_sequences, neg_sequences, seed)
-        output_csv.parent.mkdir(parents=True, exist_ok=True)
-        df.to_csv(output_csv, index=False)
-
-
-def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Prepare balanced positive/negative sequence dataset from narrowPeak using bedtools."
-    )
-    parser.add_argument("--narrowPeak", type=Path, required=True, help="Path to input .narrowPeak (BED-like) file.")
-    parser.add_argument("--genome", type=Path, required=True, help="Path to reference genome FASTA.")
-    parser.add_argument("--output", type=Path, required=True, help="Path to output CSV file.")
-    parser.add_argument("--seed", type=int, default=42, help="Random seed for shuffling and balancing.")
-    return parser.parse_args(argv)
-
-
-def main() -> None:
-    args = parse_args()
-    prepare_dataset(narrowpeak=args.narrowPeak, genome=args.genome, output_csv=args.output, seed=args.seed)
-
+    print("Done!")
 
 if __name__ == "__main__":
     main()
-
-

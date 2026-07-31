@@ -10,8 +10,8 @@
 #SBATCH --mem=80G
 #SBATCH --time=03:00:00
 #SBATCH --array=0-11
-#SBATCH --output=/global/home/users/krishijaladi/petal-benchmark/logs/petal_cad2_%A_%a.log
-#SBATCH --error=/global/home/users/krishijaladi/petal-benchmark/logs/petal_cad2_%A_%a.err
+#SBATCH --output=/global/scratch/users/krishijaladi/petal-benchmark/logs/petal_cad2_%A_%a.log
+#SBATCH --error=/global/scratch/users/krishijaladi/petal-benchmark/logs/petal_cad2_%A_%a.err
 
 # PlantCAD2 c-score eval over complete_combos.tsv (do NOT regenerate the TSV).
 # Smoke one combo:  sbatch --array=3 scripts/run_savio_plantcad2.sh
@@ -24,19 +24,12 @@ module load gcc/11.4.0
 module load ml/pytorch/2.3.1-py3.11.7
 set -u
 
-REPO_ROOT="${HOME}/petal-benchmark"
+source "$(dirname "${BASH_SOURCE[0]}")/savio_env.sh"
 MANIFEST="${REPO_ROOT}/training_runs/complete_combos.tsv"
 RESULTS_DIR="${REPO_ROOT}/results/plantcad2"
 MODEL_DIR="${REPO_ROOT}/model_outputs/plantcad2"
 VENV_DIR="${REPO_ROOT}/.venvs/petal_train"
 LOG_DIR="${REPO_ROOT}/logs"
-
-# Anaconda's libstdc++ provides GLIBCXX_3.4.29 required by system-site pandas.
-if [[ -n "${CONDA_PREFIX:-}" && -d "${CONDA_PREFIX}/lib" ]]; then
-  export LD_LIBRARY_PATH="${CONDA_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-elif [[ -d /global/software/rocky-8.x86_64/manual/modules/langs/anaconda3/2024.02-1/lib ]]; then
-  export LD_LIBRARY_PATH="/global/software/rocky-8.x86_64/manual/modules/langs/anaconda3/2024.02-1/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-fi
 
 mkdir -p "${RESULTS_DIR}" "${MODEL_DIR}" "${LOG_DIR}" "${REPO_ROOT}/hf_cache"
 cd "${REPO_ROOT}"
@@ -44,10 +37,11 @@ cd "${REPO_ROOT}"
 if [[ "${AGGREGATE_ONLY:-0}" == "1" ]]; then
   source "${VENV_DIR}/bin/activate"
   python - <<'PY'
+import os
 from pathlib import Path
 import pandas as pd
 
-repo = Path.home() / "petal-benchmark"
+repo = Path(os.environ["REPO_ROOT"])
 results = repo / "results" / "plantcad2"
 summary_paths = sorted(results.glob("cscore_summary_*.csv"))
 viz_paths = sorted(results.glob("viz_*.csv"))
