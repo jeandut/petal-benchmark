@@ -11,20 +11,23 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import logging
 import os
-import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
+import torch
 import wandb
+from accelerate.utils import DistributedType
 from datasets import Dataset, concatenate_datasets
 from sklearn.metrics import (
     accuracy_score,
     average_precision_score,
     f1_score,
+    matthews_corrcoef,
     precision_recall_fscore_support,
 )
 from sklearn.model_selection import train_test_split
@@ -33,9 +36,12 @@ from transformers import (
     AutoTokenizer,
     DataCollatorWithPadding,
     Trainer,
+    TrainerCallback,
     TrainingArguments,
     set_seed,
 )
+
+from scripts.provenance import collect_provenance, write_run_sidecar
 
 # Local safetensors conversion of the HF checkpoint (pytorch_model.bin alone
 # cannot be loaded by transformers>=~4.50 on torch<2.6).
@@ -48,6 +54,19 @@ DEFAULT_MODEL = str(
 DEFAULT_MODEL_LABEL = "PlantCAD2-Small"
 HF_SOURCE_MODEL = "kuleshov-group/PlantCAD2-Small-l24-d0768"
 
+logger = logging.getLogger(__name__)
+
+
+def precision_to_flags(precision: str) -> Tuple[bool, bool]:
+    """Map --precision to TrainingArguments bf16/fp16 flags."""
+    if precision == "bf16":
+        return True, False
+    if precision == "fp16":
+        return False, True
+    if precision == "fp32":
+        return False, False
+    raise ValueError(f"Unknown precision: {precision}")
+
 
 def numpy_softmax(logits: np.ndarray) -> np.ndarray:
     z = logits - np.max(logits, axis=1, keepdims=True)
@@ -59,19 +78,7 @@ def expand_path(path: Path) -> Path:
     return Path(os.path.expanduser(str(path))).resolve()
 
 
-def git_sha(repo_root: Path) -> str:
-    try:
-        return (
-            subprocess.check_output(
-                ["git", "rev-parse", "--short", "HEAD"],
-                cwd=repo_root,
-                stderr=subprocess.DEVNULL,
-            )
-            .decode()
-            .strip()
-        )
-    except Exception:
-        return "unknown"
+PROVENANCE_COLS = ("git_sha", "data_version", "config_hash", "run_id")
 
 
 def load_sequences(csv_path: Path) -> Tuple[List[str], List[int]]:
@@ -130,25 +137,139 @@ def make_data_collator(tokenizer: AutoTokenizer):
 
 
 def binary_metrics_from_logits(logits: np.ndarray, labels: np.ndarray) -> Dict[str, float]:
+    nan_metrics = {
+        "accuracy": float("nan"),
+        "auprc": float("nan"),
+        "f1": float("nan"),
+        "mcc": float("nan"),
+    }
+    if not np.isfinite(logits).all():
+        return dict(nan_metrics)
     if logits.ndim == 1 or logits.shape[1] == 1:
         probs_pos = 1.0 / (1.0 + np.exp(-logits.squeeze()))
     else:
         probs = numpy_softmax(logits)
         probs_pos = probs[:, 1]
     if not np.isfinite(probs_pos).all():
-        # Surface numerical blow-ups instead of crashing sklearn.
-        return {"accuracy": float("nan"), "auprc": float("nan"), "f1": float("nan")}
+        return dict(nan_metrics)
     preds = (probs_pos >= 0.5).astype(int)
+    try:
+        mcc = float(matthews_corrcoef(labels, preds))
+    except ValueError:
+        mcc = float("nan")
     return {
         "accuracy": float(accuracy_score(labels, preds)),
         "auprc": float(average_precision_score(labels, probs_pos)),
         "f1": float(f1_score(labels, preds)),
+        "mcc": mcc,
     }
 
 
 def compute_metrics_fn(eval_pred) -> Dict[str, float]:
     logits, labels = eval_pred
     return binary_metrics_from_logits(logits, labels)
+
+
+class NonFiniteGuardCallback(TrainerCallback):
+    """Zero non-finite gradients so optimizer.step does not propagate NaNs."""
+
+    def __init__(self, trainer: "StableTrainer") -> None:
+        self.trainer = trainer
+
+    def on_pre_optimizer_step(self, args, state, control, **kwargs) -> None:
+        model = self.trainer.model
+        if not self.trainer._grads_are_finite(model):
+            self.trainer.nonfinite_grad_steps += 1
+            logger.warning(
+                "Non-finite gradients before optimizer_step at global_step=%s — zeroing grad",
+                state.global_step,
+            )
+            for param in model.parameters():
+                if param.grad is not None:
+                    param.grad = torch.zeros_like(param)
+
+
+class StableTrainer(Trainer):
+    """Skip optimizer steps when loss or gradients are non-finite."""
+
+    def __init__(self, *args, stability_output: Path | None = None, **kwargs):
+        self.stability_output = stability_output
+        self.nonfinite_loss_steps = 0
+        self.nonfinite_grad_steps = 0
+        super().__init__(*args, **kwargs)
+        self.add_callback(NonFiniteGuardCallback(self))
+
+    def _grads_are_finite(self, model: torch.nn.Module) -> bool:
+        for param in model.parameters():
+            if param.grad is not None and not torch.isfinite(param.grad).all():
+                return False
+        return True
+
+    def training_step(
+        self,
+        model: torch.nn.Module,
+        inputs: Dict,
+        num_items_in_batch: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        cp_context, inputs = self._prepare_context_parallel_inputs(model, inputs)
+        with cp_context():
+            model.train()
+            if hasattr(self.optimizer, "train") and callable(self.optimizer.train):
+                self.optimizer.train()
+
+            inputs = self._prepare_inputs(inputs)
+            with self.compute_loss_context_manager():
+                loss = self.compute_loss(model, inputs, num_items_in_batch=num_items_in_batch)
+
+            if not torch.isfinite(loss).all():
+                self.nonfinite_loss_steps += 1
+                logger.warning(
+                    "Non-finite loss at global_step=%s — skipping backward",
+                    self.state.global_step,
+                )
+                self.optimizer.zero_grad(set_to_none=True)
+                return torch.zeros((), device=loss.device, dtype=loss.dtype)
+
+            if self.args.n_gpu > 1:
+                loss = loss.mean()
+
+            if (
+                not self.model_accepts_loss_kwargs or num_items_in_batch is None
+            ) and self.compute_loss_func is None:
+                loss = loss / self.current_gradient_accumulation_steps
+
+            kwargs: Dict = {}
+            if self.accelerator.distributed_type == DistributedType.DEEPSPEED:
+                kwargs["scale_wrt_gas"] = False
+
+            self.accelerator.backward(loss, **kwargs)
+
+            if not self._grads_are_finite(model):
+                self.nonfinite_grad_steps += 1
+                logger.warning(
+                    "Non-finite gradients at global_step=%s — zeroing grad",
+                    self.state.global_step,
+                )
+                self.optimizer.zero_grad(set_to_none=True)
+                return torch.zeros((), device=loss.device, dtype=loss.dtype)
+
+            return loss.detach()
+
+    def train(self, *args, **kwargs):
+        output = super().train(*args, **kwargs)
+        self._write_stability_report()
+        return output
+
+    def _write_stability_report(self) -> None:
+        if self.stability_output is None:
+            return
+        payload = {
+            "nonfinite_loss_steps": self.nonfinite_loss_steps,
+            "nonfinite_grad_steps": self.nonfinite_grad_steps,
+            "skipped_nonfinite_steps": self.nonfinite_loss_steps + self.nonfinite_grad_steps,
+            "global_steps_completed": self.state.global_step,
+        }
+        write_manifest(self.stability_output, payload)
 
 
 def make_training_arguments(
@@ -173,13 +294,14 @@ def make_training_arguments(
         metric_for_best_model="auprc",
         greater_is_better=True,
         report_to=["wandb"],
-        logging_steps=50,
+        logging_steps=10,
+        warmup_ratio=0.1,
         seed=seed,
         bf16=bf16,
         fp16=fp16 and not bf16,
         # Caduceus forward only accepts input_ids/labels (no attention_mask).
         remove_unused_columns=True,
-        max_grad_norm=1.0,
+        max_grad_norm=0.5,
     )
     params = inspect.signature(TrainingArguments.__init__).parameters
     if "eval_strategy" in params:
@@ -239,11 +361,16 @@ def train_on_prebuilt_datasets(
     weight_decay: float,
     seed: int,
     max_length: int,
-    bf16: bool,
-    fp16: bool,
+    precision: str,
     extra_config: Dict[str, str],
     repo_root: Path,
+    run_config: Dict,
+    provenance: Dict[str, str],
 ) -> List[Dict[str, float | str]]:
+    run_start_time = datetime.now(timezone.utc).isoformat()
+    run_provenance = dict(provenance)
+    run_provenance["start_time"] = run_start_time
+    bf16, fp16 = precision_to_flags(precision)
     set_seed(seed)
     tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
     model = AutoModelForSequenceClassification.from_pretrained(
@@ -279,6 +406,7 @@ def train_on_prebuilt_datasets(
             "weight_decay": weight_decay,
             "seed": seed,
             "max_length": max_length,
+            "precision": precision,
             "bf16": bf16,
             "fp16": fp16,
             **extra_config,
@@ -296,7 +424,7 @@ def train_on_prebuilt_datasets(
         fp16=fp16,
     )
 
-    trainer = Trainer(
+    trainer = StableTrainer(
         model=model,
         args=args,
         train_dataset=tokenized_train,
@@ -304,6 +432,7 @@ def train_on_prebuilt_datasets(
         tokenizer=tokenizer,
         data_collator=data_collator,
         compute_metrics=compute_metrics_fn,
+        stability_output=run_output_dir / "run_stability.json",
     )
 
     trainer.train()
@@ -319,30 +448,44 @@ def train_on_prebuilt_datasets(
             "eval_bin": eval_bin,
             **extra_config,
         }
+        row.update({col: provenance[col] for col in PROVENANCE_COLS})
         row.update(metrics)
         rows.append(row)
 
+    run_end_time = datetime.now(timezone.utc).isoformat()
+    run_provenance["end_time"] = run_end_time
     best_dir = run_output_dir / "best_model"
     trainer.save_model(str(best_dir))
-    write_manifest(
-        run_output_dir / "run_manifest.json",
-        {
-            "created_at_utc": datetime.now(timezone.utc).isoformat(),
-            "git_sha": git_sha(repo_root),
-            "model_name": model_name,
-            "model_label": model_label,
-            "run_name": run_name,
-            "batch_size": batch_size,
-            "epochs": epochs,
-            "learning_rate": learning_rate,
-            "weight_decay": weight_decay,
-            "seed": seed,
-            "max_length": max_length,
-            "bf16": bf16,
-            "fp16": fp16,
+    manifest_payload = {
+        "created_at_utc": run_end_time,
+        "start_time": run_start_time,
+        "end_time": run_end_time,
+        "model_name": model_name,
+        "model_label": model_label,
+        "run_name": run_name,
+        "batch_size": batch_size,
+        "epochs": epochs,
+        "learning_rate": learning_rate,
+        "weight_decay": weight_decay,
+        "seed": seed,
+        "max_length": max_length,
+        "precision": precision,
+        "bf16": bf16,
+        "fp16": fp16,
+        "wandb_run_id": getattr(run, "id", None),
+        **{col: provenance[col] for col in PROVENANCE_COLS},
+        **extra_config,
+    }
+    write_manifest(run_output_dir / "run_manifest.json", manifest_payload)
+    write_run_sidecar(
+        run_output_dir / "run_sidecar.json",
+        config={**run_config, **extra_config, "run_name": run_name},
+        provenance=run_provenance,
+        extra={
             "wandb_run_id": getattr(run, "id", None),
-            **extra_config,
+            "best_model_dir": str(best_dir),
         },
+        end_time=run_end_time,
     )
     wandb.finish()
     return rows
@@ -389,13 +532,36 @@ def run_cscore_eval(
     weight_decay: float,
     seed: int,
     max_length: int,
-    bf16: bool,
-    fp16: bool,
+    precision: str,
     experiments: List[str],
     combo_name: str | None,
     repo_root: Path,
 ) -> pd.DataFrame:
+    combo_start_time = datetime.now(timezone.utc).isoformat()
     csvs = find_cscore_csvs(dataset_dir)
+    run_config = {
+        "learning_rate": learning_rate,
+        "warmup": 0.1,
+        "seed": seed,
+        "max_length": max_length,
+        "window": max_length,
+        "batch_size": batch_size,
+        "precision": precision,
+        "epochs": epochs,
+        "weight_decay": weight_decay,
+        "max_grad_norm": 0.5,
+        "experiments": experiments,
+        "combo_name": combo_name or "NA",
+        "model_name": model_name,
+        "model_label": model_label,
+        "dataset_dir": str(dataset_dir),
+        "source_csvs": {k: str(v) for k, v in csvs.items()},
+    }
+    provenance = collect_provenance(
+        repo=repo_root,
+        config=run_config,
+    )
+    provenance["start_time"] = combo_start_time
     splits = {bin_name: split_cscore_bin(path, seed=seed) for bin_name, path in csvs.items()}
     train_splits = {bin_name: split[0] for bin_name, split in splits.items()}
     val_splits = {bin_name: split[1] for bin_name, split in splits.items()}
@@ -424,8 +590,7 @@ def run_cscore_eval(
                 weight_decay=weight_decay,
                 seed=seed,
                 max_length=max_length,
-                bf16=bf16,
-                fp16=fp16,
+                precision=precision,
                 extra_config={
                     "experiment": "A_train_c4",
                     "train_bins": "c4",
@@ -434,6 +599,8 @@ def run_cscore_eval(
                     "combo_name": combo_name or "NA",
                 },
                 repo_root=repo_root,
+                run_config=run_config,
+                provenance=provenance,
             )
         )
 
@@ -460,8 +627,7 @@ def run_cscore_eval(
                 weight_decay=weight_decay,
                 seed=seed,
                 max_length=max_length,
-                bf16=bf16,
-                fp16=fp16,
+                precision=precision,
                 extra_config={
                     "experiment": "B_train_combined",
                     "train_bins": "c1+c2c3+c4",
@@ -470,12 +636,24 @@ def run_cscore_eval(
                     "combo_name": combo_name or "NA",
                 },
                 repo_root=repo_root,
+                run_config=run_config,
+                provenance=provenance,
             )
         )
 
+    combo_end_time = datetime.now(timezone.utc).isoformat()
+    provenance["end_time"] = combo_end_time
     summary = pd.DataFrame(rows)
     summary_output.parent.mkdir(parents=True, exist_ok=True)
     summary.to_csv(summary_output, index=False)
+
+    write_run_sidecar(
+        summary_output.with_name(f"{summary_output.stem}.run.json"),
+        config=run_config,
+        provenance=provenance,
+        extra={"summary_output": str(summary_output)},
+        end_time=combo_end_time,
+    )
 
     if viz_output is not None:
         viz = summary_to_viz(summary, model_label=model_label)
@@ -485,8 +663,9 @@ def run_cscore_eval(
     write_manifest(
         output_dir / "combo_manifest.json",
         {
-            "created_at_utc": datetime.now(timezone.utc).isoformat(),
-            "git_sha": git_sha(repo_root),
+            "created_at_utc": combo_end_time,
+            "start_time": combo_start_time,
+            "end_time": combo_end_time,
             "combo_name": combo_name,
             "dataset_dir": str(dataset_dir),
             "model_name": model_name,
@@ -498,9 +677,11 @@ def run_cscore_eval(
             "weight_decay": weight_decay,
             "seed": seed,
             "max_length": max_length,
+            "precision": precision,
             "summary_output": str(summary_output),
             "viz_output": str(viz_output) if viz_output else None,
             "source_csvs": {k: str(v) for k, v in csvs.items()},
+            **{col: provenance[col] for col in PROVENANCE_COLS},
         },
     )
     return summary
@@ -541,7 +722,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--batch_size", type=int, default=16)
     parser.add_argument("--epochs", type=int, default=3)
-    parser.add_argument("--learning_rate", type=float, default=2e-5)
+    parser.add_argument("--learning_rate", type=float, default=1e-5)
     parser.add_argument("--weight_decay", type=float, default=0.01)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
@@ -550,8 +731,12 @@ def parse_args() -> argparse.Namespace:
         default=512,
         help="Keep 512 to match BPE / baumgart 512bp windows (PlantCAD2 max is 8192).",
     )
-    parser.add_argument("--bf16", action="store_true", help="Use bf16 if GPU supports it")
-    parser.add_argument("--fp16", action="store_true", help="Use fp16 (ignored if --bf16)")
+    parser.add_argument(
+        "--precision",
+        choices=["bf16", "fp16", "fp32"],
+        default="fp32",
+        help="AMP mode (default fp32 for small-data stability; bf16/fp16 optional).",
+    )
     return parser.parse_args()
 
 
@@ -582,8 +767,7 @@ def main() -> None:
         weight_decay=args.weight_decay,
         seed=args.seed,
         max_length=args.max_length,
-        bf16=args.bf16,
-        fp16=args.fp16,
+        precision=args.precision,
         experiments=experiments,
         combo_name=args.combo_name,
         repo_root=repo_root,

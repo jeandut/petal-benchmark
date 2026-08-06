@@ -3,8 +3,8 @@
 # Needed because transformers>=~4.50 refuses torch.load on torch<2.6.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/savio_env.sh"
-module load gcc/11.4.0 ml/pytorch/2.3.1-py3.11.7
-source "${REPO_ROOT}/.venvs/petal_train/bin/activate"
+load_petal_train_modules
+activate_petal_train
 export HF_HOME="${REPO_ROOT}/hf_cache"
 python - <<'PY'
 import os

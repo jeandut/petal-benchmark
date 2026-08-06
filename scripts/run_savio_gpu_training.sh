@@ -15,17 +15,15 @@
 # The Savio PyTorch module activates conda hooks that reference unset variables,
 # so enable nounset only after module loading is complete.
 set -eo pipefail
-module load gcc/11.4.0
-module load ml/pytorch/2.3.1-py3.11.7
 set -u
 
 source "$(dirname "${BASH_SOURCE[0]}")/savio_env.sh"
+load_petal_train_modules
 DATASET_DIR="${REPO_ROOT}/baumgart_datasets"
 RUN_ROOT="${REPO_ROOT}/training_runs"
 COMBO_ROOT="${RUN_ROOT}/combo_datasets"
 RESULTS_DIR="${REPO_ROOT}/results"
 MODEL_DIR="${REPO_ROOT}/model_outputs"
-VENV_DIR="${REPO_ROOT}/.venvs/petal_train"
 LOG_FILE="${REPO_ROOT}/logs/savio_gpu_training.log"
 
 mkdir -p "${RUN_ROOT}" "${COMBO_ROOT}" "${RESULTS_DIR}" "${MODEL_DIR}" "${REPO_ROOT}/logs" "${REPO_ROOT}/hf_cache"
@@ -36,14 +34,8 @@ exec > >(tee -a "${LOG_FILE}") 2>&1
 echo "[$(date)] PETAL Savio GPU training started on ${SLURMD_NODENAME:-unknown-node}"
 echo "[$(date)] CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-unset}"
 
-if [[ ! -d "${VENV_DIR}" ]]; then
-  echo "[$(date)] Creating Python virtualenv at ${VENV_DIR}"
-  python3 -m venv --system-site-packages "${VENV_DIR}"
-fi
-
-source "${VENV_DIR}/bin/activate"
-python -m pip install --upgrade pip
-python -m pip install "transformers<5" datasets scikit-learn wandb accelerate
+activate_petal_train
+require_petal_train_smoke
 
 export WANDB_MODE="${WANDB_MODE:-offline}"
 export TOKENIZERS_PARALLELISM=false

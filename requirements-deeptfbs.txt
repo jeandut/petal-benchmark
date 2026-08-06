@@ -1,0 +1,9 @@
+# deepTFBS venv pins (Python 3.10)
+tensorflow==2.8.0
+numpy==1.23.5
+protobuf==3.20.3
+biopython
+h5py
+pandas
+scikit-learn
+scipy==1.11.4

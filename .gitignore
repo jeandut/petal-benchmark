@@ -25,6 +25,17 @@ QC_plots/
 *.tar.gz
 bedtools
 
+# Phase 2 acquisition / builds on scratch (not for git)
+data/
+jgi_download_files/
+tools/
+*.sif
+*.h5ad
+
+# Secrets / local IDE
+.env
+.cursor/
+
 # OS / editor
 .DS_Store
 *.swp
