@@ -36,6 +36,10 @@ activate_petal_train() {
   fi
   # shellcheck disable=SC1091
   source "${PETAL_TRAIN_VENV}/bin/activate"
+  # Prevent ~/.local from shadowing venv packages (broke wandb/click on job 36434803).
+  export PYTHONNOUSERSITE=1
+  # Repo root on path for `import scripts.*`; drop any prior PYTHONPATH pollution.
+  export PYTHONPATH="${REPO_ROOT}"
 }
 
 require_petal_train_smoke() {

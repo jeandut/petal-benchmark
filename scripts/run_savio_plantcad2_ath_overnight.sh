@@ -23,7 +23,11 @@ load_petal_train_modules
 cd "${REPO_ROOT}"
 activate_petal_train
 export PETAL_ALLOW_UNVERIFIED_ENV=1
+export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:$PYTHONPATH}"
 export WANDB_MODE=offline
+# Load WANDB_API_KEY from .env if present (needed for later login-node sync; offline train still OK)
+set -a; [[ -f "${REPO_ROOT}/.env" ]] && source "${REPO_ROOT}/.env"; set +a
+export WANDB_MODE=offline   # re-force after .env in case .env overrides
 export TOKENIZERS_PARALLELISM=false
 export HF_HOME="${REPO_ROOT}/hf_cache"
 export HF_HUB_DISABLE_TELEMETRY=1

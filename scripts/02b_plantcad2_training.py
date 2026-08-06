@@ -13,9 +13,12 @@ import inspect
 import json
 import logging
 import os
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Tuple
+
+os.environ.setdefault("WANDB_MODE", "offline")
 
 import numpy as np
 import pandas as pd
@@ -40,6 +43,10 @@ from transformers import (
     TrainingArguments,
     set_seed,
 )
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 from scripts.provenance import collect_provenance, write_run_sidecar
 
@@ -168,6 +175,24 @@ def binary_metrics_from_logits(logits: np.ndarray, labels: np.ndarray) -> Dict[s
 def compute_metrics_fn(eval_pred) -> Dict[str, float]:
     logits, labels = eval_pred
     return binary_metrics_from_logits(logits, labels)
+
+
+class WandbDynamicsCallback(TrainerCallback):
+    """Log training dynamics to W&B (offline). §6.2 summary CSV is primary."""
+
+    def __init__(self, trainer: "StableTrainer") -> None:
+        self.trainer = trainer
+
+    def on_log(self, args, state, control, logs=None, **kwargs) -> None:
+        if logs is None or wandb.run is None:
+            return
+        payload = dict(logs)
+        payload["nonfinite_loss_steps"] = self.trainer.nonfinite_loss_steps
+        payload["nonfinite_grad_steps"] = self.trainer.nonfinite_grad_steps
+        payload["skipped_nonfinite_steps"] = (
+            self.trainer.nonfinite_loss_steps + self.trainer.nonfinite_grad_steps
+        )
+        wandb.log(payload, step=state.global_step)
 
 
 class NonFiniteGuardCallback(TrainerCallback):
@@ -393,9 +418,11 @@ def train_on_prebuilt_datasets(
     run_output_dir = output_dir / run_name
     run_output_dir.mkdir(parents=True, exist_ok=True)
 
+    # W&B is training-dynamics only; §6.2 summary CSV is the primary results artifact.
     run = wandb.init(
         project=project,
         name=run_name,
+        settings=wandb.Settings(mode=os.environ.get("WANDB_MODE", "offline")),
         config={
             "mode": "cscore_eval",
             "model_name": model_name,
@@ -434,6 +461,7 @@ def train_on_prebuilt_datasets(
         compute_metrics=compute_metrics_fn,
         stability_output=run_output_dir / "run_stability.json",
     )
+    trainer.add_callback(WandbDynamicsCallback(trainer))
 
     trainer.train()
     rows: List[Dict[str, float | str]] = []
